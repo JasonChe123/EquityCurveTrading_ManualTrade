@@ -12,6 +12,9 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import random
 import time
+import sys
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from apply_equity_curve_win_loss_counter import calculate_consecutive_losses_today, determine_trade_decision
 
 try:
     import pywinauto
@@ -574,6 +577,7 @@ class TradingGUI:
         self._cached_tradovate_tab = None
         self._ib_connected = True
         self._ui_widgets = []
+        self._consecutive_losses_today = 0  # Track consecutive losses for the current day
 
         self._init_trade_record()
         self._init_chart()
@@ -1119,22 +1123,18 @@ class TradingGUI:
             else:
                 row['5_sma'] = ''
         
-        # Calculate is_trade for each row
+        # Calculate is_trade for each row using shared logic
         for i, row in enumerate(rows):
-            # is_trade: 1 if previous signal >= previous 5_sma, else -1
-            if i == 0:
-                is_trade = -1  # No previous signal for first row
-            else:
-                prev_signal = signals[i-1]
-                prev_5_sma_str = rows[i-1].get('5_sma', 0)
-                prev_5_sma = float(prev_5_sma_str) if prev_5_sma_str and str(prev_5_sma_str).strip() else 0.0
-                is_trade = 1 if prev_signal >= prev_5_sma else -1
+            # Determine trade decision using shared logic
+            is_trade, quantity_multiplier = determine_trade_decision(rows, i)
             row['is_trade'] = is_trade
         
-        # Calculate equity_curve_trading_value for each row
+        # Calculate equity_curve_trading_value for each row using shared logic
         equity_curve_value = 0.0
         for i, row in enumerate(rows):
-            is_trade = int(row.get('is_trade', -1))
+            # Determine trade decision using shared logic
+            is_trade, quantity_multiplier = determine_trade_decision(rows, i)
+            
             profit_loss_str = row.get('profit_loss', 0)
             if isinstance(profit_loss_str, str):
                 profit_loss_str = profit_loss_str.strip()
@@ -1144,17 +1144,17 @@ class TradingGUI:
                 commission_str = commission_str.strip()
             commission = float(commission_str) if commission_str else 0.0
             
-            # Skip equity curve calculation for trades without 5_sma values (first 4 trades)
-            sma_5_str = row.get('5_sma', '')
-            if not sma_5_str or not str(sma_5_str).strip():
-                equity_curve_trading_value = equity_curve_value  # No change, skip this trade
+            # Only calculate equity curve if orders are placed (is_trade != 0)
+            if is_trade == 1:
+                # Follow trade: add profit_loss
+                equity_curve_trading_value = equity_curve_value + (profit_loss * quantity_multiplier)
+            elif is_trade == -1:
+                # Reverse trade: subtract profit_loss and 2*commission
+                equity_curve_trading_value = equity_curve_value - (profit_loss * quantity_multiplier) - (2 * commission * quantity_multiplier)
             else:
-                if is_trade == 1:
-                    # Follow trade: add profit_loss
-                    equity_curve_trading_value = equity_curve_value + profit_loss
-                else:  # is_trade == -1
-                    # Reverse trade: subtract profit_loss and 2*commission
-                    equity_curve_trading_value = equity_curve_value - profit_loss - (2 * commission)
+                # No trade: no change
+                equity_curve_trading_value = equity_curve_value
+            
             equity_curve_value = equity_curve_trading_value
             row['equity_curve_trading_value'] = round(equity_curve_trading_value, 2)
         
@@ -1725,6 +1725,22 @@ class TradingGUI:
             return last_close + distance_points, last_close - distance_points
         return last_close - distance_points, last_close + distance_points
 
+    def _get_consecutive_losses_today(self) -> int:
+        """Calculate consecutive loss trades for the current day from the trade record."""
+        if not os.path.exists(self.trade_record_file):
+            return 0
+        
+        with open(self.trade_record_file, 'r', newline='') as f:
+            reader = csv.DictReader(f)
+            rows = list(reader)
+        
+        # Find the index of the last row (most recent trade)
+        if not rows:
+            return 0
+        
+        # Use shared function to calculate consecutive losses for the last row
+        return calculate_consecutive_losses_today(rows, len(rows) - 1)
+
     def _connect_browser(self) -> None:
         """Connect to browser (Firefox or Chrome) for tradovate.com/ninjatrader.com automation."""
         if not PYWINAUTO_AVAILABLE:
@@ -1897,6 +1913,23 @@ class TradingGUI:
         except Exception as e:
             messagebox.showwarning("Browser Automation Error", f"Could not send keyboard shortcut to tradovate.com/ninjatrader.com: {str(e)}")
 
+    def _get_last_trade_result(self) -> str:
+        """Get the result of the last closed trade from the trade record."""
+        if not os.path.exists(self.trade_record_file):
+            return ""
+        
+        with open(self.trade_record_file, 'r', newline='') as f:
+            reader = csv.DictReader(f)
+            rows = list(reader)
+            
+            # Iterate from most recent to oldest
+            for row in reversed(rows):
+                result = row.get('result', '').strip()
+                if result:
+                    return result
+        
+        return ""
+
     def _send_order(self, action: str) -> None:
         try:
             symbol = self.symbol_var.get().strip()
@@ -1918,11 +1951,36 @@ class TradingGUI:
                 self.contract = self._cached_contract
                 min_tick = self._cached_min_tick
             
-            # Determine the actual action to use for live trading (may be reversed)
-            if self.reverse_order_var.get():
-                actual_action = "SELL" if action == "BUY" else "BUY"
-            else:
+            # Determine trade decision using shared logic
+            # Load all rows to determine decision
+            rows = []
+            if os.path.exists(self.trade_record_file):
+                with open(self.trade_record_file, 'r', newline='') as f:
+                    reader = csv.DictReader(f)
+                    rows = list(reader)
+            
+            is_trade, quantity_multiplier = determine_trade_decision(rows, len(rows))
+            
+            # Determine actual action based on is_trade state
+            if is_trade == 1:
+                # Follow trade: normal direction
                 actual_action = action
+                reverse_reason = ""
+            elif is_trade == -1:
+                # Reverse trade: reverse direction
+                actual_action = "SELL" if action == "BUY" else "BUY"
+                reverse_reason = "AUTO-LAST-LOSS"
+            elif self.reverse_order_var.get():
+                # Manual reverse override (even when is_trade=0)
+                actual_action = "SELL" if action == "BUY" else "BUY"
+                reverse_reason = "MANUAL"
+                is_trade = 1  # Override to allow manual orders
+            else:
+                # No trade: normal direction but no live orders
+                actual_action = action
+                reverse_reason = ""
+            
+            live_quantity = quantity * quantity_multiplier
             
             # Calculate TP/SL for demo trade (based on original action)
             demo_tp, demo_sl = self._ib_bracket_prices(action, distance_points)
@@ -1944,33 +2002,46 @@ class TradingGUI:
             )
             status.append("DEMO MODE")
             
-            # Send IB order only if checkbox is checked
-            if self.ib_send_var.get():
+            # Send IB order only if checkbox is checked AND is_trade != 0
+            if self.ib_send_var.get() and is_trade != 0:
                 self.demo_status_var.set("")
                 order_id = self.app.place_bracket_market_order(
                     self.contract,
                     actual_action,
-                    quantity,
+                    live_quantity,
                     live_tp,
                     live_sl,
                 )
                 status.append(f"IB #{order_id}")
+                if reverse_reason:
+                    status[-1] += f" ({reverse_reason})"
+                if quantity_multiplier > 1:
+                    status[-1] += f" (2x QTY)"
             
-            # Send MT5 order only if checkbox is checked
-            if self.mt5_send_var.get() and self.mt5_app.available and self.mt5_app.connected:
+            # Send MT5 order only if checkbox is checked AND is_trade != 0
+            if self.mt5_send_var.get() and self.mt5_app.available and self.mt5_app.connected and is_trade != 0:
                 mt5_order_id = self.mt5_app.place_bracket_market_order(
                     mt5_symbol or symbol,
                     actual_action,
-                    1.0,  # Use 1.0 so final volume = MT5 Contract Size (method multiplies by contract_size)
+                    float(quantity_multiplier),  # Use multiplier for MT5 volume
                     mt5_contract_size,
                     distance_points,
                     distance_points,
                 )
                 status.append(f"MT5 #{mt5_order_id} ({actual_action})")
+                if reverse_reason:
+                    status[-1] += f" ({reverse_reason})"
+                if quantity_multiplier > 1:
+                    status[-1] += f" (2x QTY)"
             
-            # Send keyboard shortcut to tradovate.com/ninjatrader.com if checkbox is checked
-            if self.tradovate_send_var.get():
+            # Send keyboard shortcut to tradovate.com/ninjatrader.com if checkbox is checked AND is_trade != 0
+            if self.tradovate_send_var.get() and is_trade != 0:
                 self._send_tradovate_shortcut(actual_action)
+                status.append(f"Tradovate ({actual_action})")
+                if reverse_reason:
+                    status[-1] += f" ({reverse_reason})"
+                if quantity_multiplier > 1:
+                    status[-1] += f" (2x QTY)"
             
             # Record trade once after all orders are sent
             remark = ", ".join(status)

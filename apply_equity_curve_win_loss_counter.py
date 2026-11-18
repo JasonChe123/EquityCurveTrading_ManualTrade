@@ -1,11 +1,61 @@
 import csv
-from typing import List, Dict
+from typing import List, Dict, Tuple
 
 def calculate_5_sma(demo_values: List[float]) -> float:
     """Calculate 5-period simple moving average."""
     if len(demo_values) == 0:
         return 0.0
     return sum(demo_values[-5:]) / 5
+
+def calculate_consecutive_losses_today(rows: List[Dict], current_index: int) -> int:
+    """Calculate consecutive loss trades for the current day up to current_index."""
+    trade_date = rows[current_index].get('date', '')
+    consecutive_losses = 0
+    for j in range(current_index):
+        prev_row = rows[j]
+        prev_date = prev_row.get('date', '')
+        prev_result = prev_row.get('result', '').strip()
+        if prev_date == trade_date and prev_result == 'SL':
+            consecutive_losses += 1
+        elif prev_date != trade_date:
+            break
+    return consecutive_losses
+
+def determine_trade_decision(rows: List[Dict], current_index: int) -> Tuple[int, int]:
+    """
+    Determine trade decision based on new rules.
+    
+    Returns:
+        Tuple of (is_trade, quantity_multiplier)
+        - is_trade: 1 for follow trade, -1 for reverse trade, 0 for no trade
+        - quantity_multiplier: 1 or 2 based on consecutive losses
+    """
+    consecutive_losses_today = calculate_consecutive_losses_today(rows, current_index)
+    
+    # Check if last trade was SL (all-time rule)
+    last_trade_result = ''
+    if current_index > 0:
+        last_trade_result = rows[current_index - 1].get('result', '').strip()
+    
+    # Determine if we should place live orders
+    should_place_live_orders_consecutive = consecutive_losses_today >= 2
+    should_place_live_orders_last_loss = last_trade_result == 'SL'
+    
+    # Determine is_trade state (1=follow, -1=reverse, 0=no trade)
+    if should_place_live_orders_consecutive:
+        # Consecutive loss rule: follow trade (normal direction)
+        is_trade = 1
+    elif should_place_live_orders_last_loss:
+        # Last loss rule: reverse trade
+        is_trade = -1
+    else:
+        # No condition met: no trade
+        is_trade = 0
+    
+    # Determine quantity multiplier
+    quantity_multiplier = 2 if consecutive_losses_today >= 3 else 1
+    
+    return is_trade, quantity_multiplier
 
 def apply_equity_curve_logic(input_file: str, output_file: str) -> None:
     """Read backup CSV, apply equity curve trading logic, and save to output."""
@@ -53,14 +103,8 @@ def apply_equity_curve_logic(input_file: str, output_file: str) -> None:
     peak_value = 0.0
     
     for i, row in enumerate(rows):
-        # Calculate is_trade (1 if previous signal > 5_sma, -1 otherwise)
-        if i == 0:
-            is_trade = -1  # First trade is not taken
-        else:
-            prev_signal = signals[i-1]
-            prev_5_sma_str = rows[i-1].get('5_sma', 0)
-            prev_5_sma = float(prev_5_sma_str) if prev_5_sma_str and str(prev_5_sma_str).strip() else 0.0
-            is_trade = 1 if prev_signal >= prev_5_sma else -1
+        # Determine trade decision using shared logic
+        is_trade, quantity_multiplier = determine_trade_decision(rows, i)
         row['is_trade'] = is_trade
         
         # Calculate equity_curve_trading_value
@@ -70,17 +114,16 @@ def apply_equity_curve_logic(input_file: str, output_file: str) -> None:
         commission_str = row.get('commission', '0')
         commission = float(commission_str) if commission_str and str(commission_str).strip() else 0.0
         
-        # Skip equity curve calculation for trades without 5_sma values (first 4 trades)
-        sma_5_str = row.get('5_sma', '')
-        if not sma_5_str or not str(sma_5_str).strip():
-            equity_curve_trading_value = equity_curve_value  # No change, skip this trade
+        # Only calculate equity curve if orders are placed (is_trade != 0)
+        if is_trade == 1:
+            # Follow trade: add profit_loss
+            equity_curve_trading_value = equity_curve_value + (profit_loss * quantity_multiplier)
+        elif is_trade == -1:
+            # Reverse trade: subtract profit_loss and 2*commission
+            equity_curve_trading_value = equity_curve_value - (profit_loss * quantity_multiplier) - (2 * commission * quantity_multiplier)
         else:
-            if is_trade == 1:
-                # Follow trade: add profit_loss
-                equity_curve_trading_value = equity_curve_value + profit_loss
-            else:  # is_trade == -1
-                # Reverse trade: subtract profit_loss and 2*commission
-                equity_curve_trading_value = equity_curve_value - profit_loss - (2 * commission)
+            # No trade: no change
+            equity_curve_trading_value = equity_curve_value
         
         equity_curve_value = equity_curve_trading_value
         row['equity_curve_trading_value'] = round(equity_curve_trading_value, 2)
