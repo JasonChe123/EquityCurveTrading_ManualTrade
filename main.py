@@ -560,6 +560,7 @@ class TradingGUI:
         self.ib_send_var = tk.BooleanVar(value=False)
         self.mt5_send_var = tk.BooleanVar(value=False)
         self.tradovate_send_var = tk.BooleanVar(value=False)
+        self.skip_rules_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Connecting...")
         self.demo_status_var = tk.StringVar(value="")
         self.atr_display_var = tk.StringVar(value="ATR: --")
@@ -602,7 +603,7 @@ class TradingGUI:
         reverse_order_cb.grid(row=0, column=0, sticky="w")
         self._ui_widgets.append(reverse_order_cb)
         reverse_order_lock_cb = ttk.Checkbutton(main, text="Reverse Order Lock", variable=self.reverse_order_lock_var)
-        reverse_order_lock_cb.grid(row=0, column=3, sticky="w")
+        reverse_order_lock_cb.grid(row=0, column=3, columnspan=2, sticky="w")
         self._ui_widgets.append(reverse_order_lock_cb)
         ttk.Label(main, text="ATR Mult").grid(row=0, column=1, sticky="w")
         atr_entry = ttk.Entry(main, textvariable=self.atr_var, width=12)
@@ -649,8 +650,11 @@ class TradingGUI:
         self._ui_widgets.append(mt5_contract_size_entry)
 
         tradovate_send_cb = ttk.Checkbutton(main, text="Send to Tradovate/NinjaTrader", variable=self.tradovate_send_var)
-        tradovate_send_cb.grid(row=3, column=0, sticky="w")
+        tradovate_send_cb.grid(row=3, column=0, columnspan=2, sticky="w")
         self._ui_widgets.append(tradovate_send_cb)
+        skip_rules_cb = ttk.Checkbutton(main, text="Skip Rules (Send Same as Demo)", variable=self.skip_rules_var)
+        skip_rules_cb.grid(row=3, column=3, columnspan=2, sticky="w")
+        self._ui_widgets.append(skip_rules_cb)
 
         button_row = ttk.Frame(main)
         button_row.grid(row=4, column=0, columnspan=6, sticky="we", pady=(12, 8))
@@ -936,7 +940,8 @@ class TradingGUI:
             "is_trade",
             "equity_curve_trading_value",
             "drawdown",
-            "remark"
+            "remark",
+            "reverse_mode"
         ]
         if not os.path.exists(self.trade_record_file):
             with open(self.trade_record_file, 'w', newline='') as f:
@@ -960,7 +965,8 @@ class TradingGUI:
             "commission",
             "profit_loss",
             "demo_value",
-            "remark"
+            "remark",
+            "reverse_mode"
         ]
         if not os.path.exists(self.trade_backup_file):
             with open(self.trade_backup_file, 'w', newline='') as f:
@@ -1004,23 +1010,24 @@ class TradingGUI:
         quantity: int,
         side: str,
         demo_value: str,
-        remark: str = ""
+        remark: str = "",
+        reverse_mode: bool = False
     ) -> None:
         # Calculate bet as max(tp_distance, sl_distance) * quantity * multiplier
         tp_distance = abs(take_profit - open_price)
         sl_distance = abs(stoploss - open_price)
         multiplier = self._get_multiplier(ticker)
         bet = max(tp_distance, sl_distance) * quantity * multiplier
-        
+
         # Get commission
         commission = self._get_commission(ticker)
-        
+
         # Calculate cumulative demo_value (running total of profit_loss)
         cumulative_demo_value = self._get_cumulative_demo_value()
-        
+
         # Calculate trade number
         trade_number = self._get_next_trade_number()
-        
+
         row = [
             datetime.now().strftime('%Y-%m-%d'),
             datetime.now().strftime('%H:%M:%S'),
@@ -1042,7 +1049,8 @@ class TradingGUI:
             "",  # is_trade
             "",  # equity_curve_trading_value
             "",  # drawdown
-            remark
+            remark,
+            "1" if reverse_mode else "0"  # reverse_mode
         ]
         with open(self.trade_record_file, 'a', newline='') as f:
             writer = csv.writer(f)
@@ -1091,6 +1099,11 @@ class TradingGUI:
 
     def _recalculate_derived_fields(self, rows: list[dict]) -> list[dict]:
         """Recalculate all derived fields (demo_value, 5_sma, signal, is_trade, equity_curve_trading_value) for all rows."""
+        # Ensure reverse_mode field exists in all rows (for backward compatibility)
+        for row in rows:
+            if 'reverse_mode' not in row:
+                row['reverse_mode'] = '0'
+
         # Calculate demo_value (cumulative profit_loss), signal (win/loss counter), and 5_sma
         win_loss_count = 0.0  # This is the Signal (win/loss counter)
         cumulative_profit_loss = 0.0  # This is the Demo Value (cumulative profit/loss)
@@ -1193,40 +1206,47 @@ class TradingGUI:
         """Initialize drawdown values for existing trades that don't have them."""
         if not os.path.exists(self.trade_record_file):
             return
-        
+
         # Read all rows from CSV
         rows = []
-        
+
         with open(self.trade_record_file, 'r', newline='') as f:
             reader = csv.DictReader(f)
             for row in reader:
+                # Migrate old field name tradovate_reverse_mode to reverse_mode
+                if 'tradovate_reverse_mode' in row and 'reverse_mode' not in row:
+                    row['reverse_mode'] = row['tradovate_reverse_mode']
+                    del row['tradovate_reverse_mode']
                 rows.append(row)
-        
+
         # Always recalculate all derived fields (including drawdown) to ensure correct values
         rows = self._recalculate_derived_fields(rows)
-        
+
         # Write updated rows back to CSV
         with open(self.trade_record_file, 'w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=self.trade_record_fieldnames)
             writer.writeheader()
             writer.writerows(rows)
-        
+
         print(f"Recalculated drawdown values for {len(rows)} rows")
 
     def _load_open_positions(self) -> None:
         """Load open positions from CSV file (trades with empty result)."""
         self.open_positions = []
         self.positions_tree.delete(*self.positions_tree.get_children())
-        
+
         if not os.path.exists(self.trade_record_file):
             return
-        
+
         # Get the latest signal and 5_sma from the most recent closed trade
         latest_signal, latest_sma_5 = self._get_latest_closed_trade_signal_and_sma()
-        
+
         with open(self.trade_record_file, 'r', newline='') as f:
             reader = csv.DictReader(f)
             for row in reader:
+                # Migrate old field name tradovate_reverse_mode to reverse_mode
+                if 'tradovate_reverse_mode' in row and 'reverse_mode' not in row:
+                    row['reverse_mode'] = row['tradovate_reverse_mode']
                 # Only show trades with empty result (open positions)
                 if not row.get('result', '').strip():
                     self.open_positions.append(row)
@@ -1275,24 +1295,24 @@ class TradingGUI:
         # Only allow auto-update after startup to avoid unrealistic updates from historical data
         if not self._allow_auto_update:
             return
-        
+
         # Read all rows from CSV
         rows = []
         updated = False
         updated_row = None
-        
+
         with open(self.trade_record_file, 'r', newline='') as f:
             reader = csv.DictReader(f)
             for row in reader:
                 # Check if this row matches the position
-                if (row.get('date') == position.get('date') and 
-                    row.get('create_time') == position.get('create_time') and 
-                    row.get('ticker') == position.get('ticker') and 
+                if (row.get('date') == position.get('date') and
+                    row.get('create_time') == position.get('create_time') and
+                    row.get('ticker') == position.get('ticker') and
                     not row.get('result', '').strip()):
-                    
+
                     # Update the result
                     row['result'] = result
-                    
+
                     # Calculate profit_loss
                     open_price = float(row.get('open_price', 0))
                     take_profit = float(row.get('take_profit', 0))
@@ -1301,58 +1321,65 @@ class TradingGUI:
                     side = row.get('side', '')
                     multiplier = float(row.get('multiplier', 1))
                     commission = float(row.get('commission', 0))
-                    
+
                     if result == "TP":
                         exit_price = take_profit
                     else:  # SL
                         exit_price = stoploss
-                    
+
                     if side == "BUY":
                         gross_profit = (exit_price - open_price) * quantity * multiplier
                     else:  # SELL
                         gross_profit = (open_price - exit_price) * quantity * multiplier
-                    
+
                     profit_loss = gross_profit - commission
                     row['profit_loss'] = round(profit_loss, 2)
                     updated = True
                     updated_row = row  # Track the row that was updated
-                
+
                 rows.append(row)
-        
+
         if not updated:
             return
-        
+
+        # Send close order to Tradovate if checkbox is checked AND position was sent to Tradovate
+        if self.tradovate_send_var.get() and updated_row and "Tradovate" in updated_row.get('remark', ''):
+            print(f"Auto-closing position on Tradovate: {updated_row.get('ticker')} {result}")
+            reverse_str = updated_row.get('reverse_mode', updated_row.get('tradovate_reverse_mode', '0')).strip()
+            reverse = reverse_str == "1"
+            self._send_tradovate_shortcut("CLOSE", quantity_multiplier=1, position_side=updated_row.get('side'), reverse_mode=reverse)
+
         # Recalculate all derived fields
         rows = self._recalculate_derived_fields(rows)
-        
+
         # Write updated rows back to CSV
         with open(self.trade_record_file, 'w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=self.trade_record_fieldnames)
             writer.writeheader()
             writer.writerows(rows)
-        
+
         # Append only the newly completed trade to backup file (only raw trade fields, no equity curve strategy fields)
         if updated and updated_row:
             backup_headers = [
                 "date", "create_time", "trade_number", "ticker", "open_price",
                 "take_profit", "stoploss", "quantity", "result", "side",
-                "multiplier", "bet", "commission", "profit_loss", "demo_value", "remark"
+                "multiplier", "bet", "commission", "profit_loss", "demo_value", "remark", "reverse_mode"
             ]
             backup_row = {k: updated_row.get(k, '') for k in backup_headers}
             with open(self.trade_backup_file, 'a', newline='') as f:
                 writer = csv.DictWriter(f, fieldnames=backup_headers)
                 writer.writerow(backup_row)
-        
+
         # Refresh the table
         self._load_open_positions()
-        
+
         # Update chart if window is open
         if self.chart_window is not None and tk.Toplevel.winfo_exists(self.chart_window):
             self.root.after(100, self._update_chart)
-        
+
         # Update reverse order checkbox based on latest signal vs 5 SMA
         self._update_reverse_order_checkbox()
-        
+
         print(f"Auto-updated position {position.get('ticker')} to {result}")
 
     def _show_context_menu(self, event) -> None:
@@ -1861,26 +1888,35 @@ class TradingGUI:
         except Exception as e:
             print(f"Failed to send test Ctrl+B: {str(e)}")
 
-    def _send_tradovate_shortcut(self, action: str) -> None:
-        """Send keyboard shortcut to tradovate.com/ninjatrader.com browser tab."""
+    def _send_tradovate_shortcut(self, action: str, quantity_multiplier: int = 1, position_side: str = None, reverse_mode: bool = False) -> None:
+        """Send keyboard shortcut to tradovate.com/ninjatrader.com browser tab.
+
+        Args:
+            action: "BUY", "SELL", or "CLOSE"
+            quantity_multiplier: Number of times to send the shortcut (simulates order multiplier)
+            position_side: For CLOSE action, the side of the position being closed ("BUY" or "SELL")
+            reverse_mode: Whether reverse mode is enabled for this position
+        """
+        print(f"_send_tradovate_shortcut called: action={action}, quantity_multiplier={quantity_multiplier}, position_side={position_side}, reverse_mode={reverse_mode}")
+
         if not PYWINAUTO_AVAILABLE:
             messagebox.showwarning("Browser Automation", "pywinauto library is not installed. Cannot send keyboard shortcuts to tradovate.com/ninjatrader.com")
             return
-        
+
         # Check if browser is still connected
         if not self._check_browser_status():
             messagebox.showwarning("Browser Disconnected", "Browser has been closed or is not connected. Please click 'Reconnect Browser' button.")
             return
-        
+
         try:
             browser = self.browser_window
             if browser is None:
                 messagebox.showwarning("Browser Not Connected", "Browser connection is not available. Please click 'Reconnect Browser' button.")
                 return
-            
+
             # Try to find the tab with tradovate.com/ninjatrader.com - use cached reference if available
             tradovate_tab = self._cached_tradovate_tab
-            
+
             # If no cached tab or cached tab is invalid, search for it
             if tradovate_tab is None:
                 tradovate_tab = self._find_tradovate_tab(browser)
@@ -1888,7 +1924,7 @@ class TradingGUI:
                     messagebox.showwarning("Tab Not Found", f"Could not find a tab with tradovate.com/ninjatrader.com in {self.browser_name}")
                     return
                 self._cached_tradovate_tab = tradovate_tab
-            
+
             # Set focus on the tradovate/NinjaTrader tab
             try:
                 tradovate_tab.set_focus()
@@ -1902,16 +1938,90 @@ class TradingGUI:
                     messagebox.showwarning("Tab Not Found", f"Could not find a tab with tradovate.com/ninjatrader.com in {self.browser_name}")
                     return
                 self._cached_tradovate_tab = tradovate_tab
-                
+
                 tradovate_tab.set_focus()
                 time.sleep(random.random()*0.2)
                 send_keys("{ESC}")
-            
-            # Determine which shortcut to send based on action and reverse order checkbox
-            send_keys("^%b") if action == "BUY" else send_keys("^%s")
+
+            # Determine which shortcut to send based on action
+            if action == "CLOSE":
+                if position_side is None:
+                    # Get the side from the first open position
+                    position_side = self._get_first_open_position_side()
+
+                if position_side == "BUY":
+                    # To close a BUY position, we need to SELL
+                    close_action = "SELL"
+                elif position_side == "SELL":
+                    # To close a SELL position, we need to BUY
+                    close_action = "BUY"
+                else:
+                    # Default to SELL if no position side found
+                    close_action = "SELL"
+
+                # Apply reverse mode if enabled
+                if reverse_mode:
+                    close_action = "SELL" if close_action == "BUY" else "BUY"
+
+                shortcut = "^%b" if close_action == "BUY" else "^%s"
+            else:
+                # For BUY/SELL actions, use the action directly
+                shortcut = "^%b" if action == "BUY" else "^%s"
+
+            for _ in range(quantity_multiplier):
+                send_keys(shortcut)
+                time.sleep(random.random()*0.1)  # Small delay between key presses
 
         except Exception as e:
             messagebox.showwarning("Browser Automation Error", f"Could not send keyboard shortcut to tradovate.com/ninjatrader.com: {str(e)}")
+
+    def _get_first_open_position_side(self) -> str:
+        """Get the side of the first open position from the trade record."""
+        if not os.path.exists(self.trade_record_file):
+            return ""
+
+        with open(self.trade_record_file, 'r', newline='') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                result = row.get('result', '').strip()
+                if not result:
+                    # This is an open position
+                    return row.get('side', '').strip()
+
+        return ""
+
+    def _get_first_open_position_reverse_mode(self) -> bool:
+        """Get the reverse_mode of the first open position from the trade record."""
+        if not os.path.exists(self.trade_record_file):
+            return False
+
+        with open(self.trade_record_file, 'r', newline='') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                result = row.get('result', '').strip()
+                if not result:
+                    # This is an open position
+                    # Check for both old and new field names for backward compatibility
+                    reverse_str = row.get('reverse_mode', row.get('tradovate_reverse_mode', '0')).strip()
+                    return reverse_str == "1"
+
+        return False
+
+    def _was_position_sent_to_tradovate(self) -> bool:
+        """Check if the first open position was sent to Tradovate by checking its remark."""
+        if not os.path.exists(self.trade_record_file):
+            return False
+
+        with open(self.trade_record_file, 'r', newline='') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                result = row.get('result', '').strip()
+                if not result:
+                    # This is an open position
+                    remark = row.get('remark', '').strip()
+                    return "Tradovate" in remark
+
+        return False
 
     def _get_last_trade_result(self) -> str:
         """Get the result of the last closed trade from the trade record."""
@@ -1958,29 +2068,38 @@ class TradingGUI:
                 with open(self.trade_record_file, 'r', newline='') as f:
                     reader = csv.DictReader(f)
                     rows = list(reader)
-            
-            is_trade, quantity_multiplier = determine_trade_decision(rows, len(rows))
-            
-            # Determine actual action based on is_trade state
-            if is_trade == 1:
-                # Follow trade: normal direction
-                actual_action = action
-                reverse_reason = ""
-            elif is_trade == -1:
-                # Reverse trade: reverse direction
-                actual_action = "SELL" if action == "BUY" else "BUY"
-                reverse_reason = "AUTO-LAST-LOSS"
-            elif self.reverse_order_var.get():
-                # Manual reverse override (even when is_trade=0)
-                actual_action = "SELL" if action == "BUY" else "BUY"
-                reverse_reason = "MANUAL"
-                is_trade = 1  # Override to allow manual orders
+
+            # Check if skip rules is enabled
+            if self.skip_rules_var.get():
+                # Skip all win-loss-counter rules, send same orders as demo with preset quantity
+                is_trade = 1  # Always trade
+                quantity_multiplier = 1  # Use preset quantity, no multiplier
+                actual_action = action  # Use original action, no reversal
+                reverse_reason = "SKIP-RULES"
+                live_quantity = quantity  # Use preset quantity
             else:
-                # No trade: normal direction but no live orders
-                actual_action = action
-                reverse_reason = ""
-            
-            live_quantity = quantity * quantity_multiplier
+                # Apply normal win-loss-counter rules
+                is_trade, quantity_multiplier = determine_trade_decision(rows, len(rows))
+
+                # Determine actual action based on is_trade state
+                if is_trade == 1:
+                    # Follow trade: normal direction (unless manual reverse is checked)
+                    if self.reverse_order_var.get():
+                        actual_action = "SELL" if action == "BUY" else "BUY"
+                        reverse_reason = "MANUAL"
+                    else:
+                        actual_action = action
+                        reverse_reason = ""
+                elif is_trade == -1:
+                    # Reverse trade: reverse direction (manual reverse has no effect on already reversed trades)
+                    actual_action = "SELL" if action == "BUY" else "BUY"
+                    reverse_reason = "AUTO-LAST-LOSS"
+                else:
+                    # No trade: no live orders regardless of manual reverse checkbox
+                    actual_action = action
+                    reverse_reason = ""
+
+                live_quantity = quantity * quantity_multiplier
             
             # Calculate TP/SL for demo trade (based on original action)
             demo_tp, demo_sl = self._ib_bracket_prices(action, distance_points)
@@ -2036,7 +2155,7 @@ class TradingGUI:
             
             # Send keyboard shortcut to tradovate.com/ninjatrader.com if checkbox is checked AND is_trade != 0
             if self.tradovate_send_var.get() and is_trade != 0:
-                self._send_tradovate_shortcut(actual_action)
+                self._send_tradovate_shortcut(actual_action, quantity_multiplier)
                 status.append(f"Tradovate ({actual_action})")
                 if reverse_reason:
                     status[-1] += f" ({reverse_reason})"
@@ -2045,6 +2164,8 @@ class TradingGUI:
             
             # Record trade once after all orders are sent
             remark = ", ".join(status)
+            # Determine reverse_mode: True if actual_action differs from original action
+            reverse = (actual_action != action)
             self._record_trade(
                 ticker=symbol,
                 open_price=self.app.last_close,
@@ -2053,7 +2174,8 @@ class TradingGUI:
                 quantity=1,  # Always use 1 for demo trade in Open Position
                 side=action,
                 demo_value="LIVE",
-                remark=remark
+                remark=remark,
+                reverse_mode=reverse
             )
                 
             self.status_var.set(f"Sent {action} bracket order: " + ", ".join(status))
@@ -2086,9 +2208,20 @@ class TradingGUI:
                 mt5_order_id = self.mt5_app.close_position(mt5_symbol or symbol)
                 status.append(f"MT5 #{mt5_order_id}")
             
-            # Send keyboard shortcut to tradovate.com/ninjatrader.com if checkbox is checked
-            if self.tradovate_send_var.get():
-                self._send_tradovate_shortcut("CLOSE")
+            # Send keyboard shortcut to tradovate.com/ninjatrader.com if checkbox is checked AND position was sent to Tradovate
+            if self.tradovate_send_var.get() and self._was_position_sent_to_tradovate():
+                print(f"Tradovate send checkbox is checked and position was sent to Tradovate. Sending close shortcut...")
+                reverse = self._get_first_open_position_reverse_mode()
+                print(f"Reverse mode from history: {reverse}")
+                self._send_tradovate_shortcut("CLOSE", quantity_multiplier=1, reverse_mode=reverse)
+                status.append(f"Tradovate (CLOSE)")
+                if reverse:
+                    status[-1] += " (REVERSE)"
+            else:
+                if not self.tradovate_send_var.get():
+                    print(f"Tradovate send checkbox is NOT checked. Skipping close shortcut.")
+                elif not self._was_position_sent_to_tradovate():
+                    print(f"Position was not sent to Tradovate. Skipping close shortcut.")
             
             # Update all open trades with result="CLOSE" and profit_loss=0
             self._update_all_open_positions_to_closed()

@@ -9,16 +9,27 @@ def calculate_5_sma(demo_values: List[float]) -> float:
 
 def calculate_consecutive_losses_today(rows: List[Dict], current_index: int) -> int:
     """Calculate consecutive loss trades for the current day up to current_index."""
+    if not rows or current_index >= len(rows):
+        return 0
     trade_date = rows[current_index].get('date', '')
     consecutive_losses = 0
-    for j in range(current_index):
+    
+    # Iterate backwards from the current trade to count consecutive SLs
+    for j in range(current_index - 1, -1, -1):
         prev_row = rows[j]
         prev_date = prev_row.get('date', '')
         prev_result = prev_row.get('result', '').strip()
-        if prev_date == trade_date and prev_result == 'SL':
-            consecutive_losses += 1
-        elif prev_date != trade_date:
+        
+        # Stop if we reach a different day
+        if prev_date != trade_date:
             break
+        
+        # Count consecutive SLs, stop on TP or CLOSE
+        if prev_result == 'SL':
+            consecutive_losses += 1
+        elif prev_result in ('TP', 'CLOSE'):
+            break
+    
     return consecutive_losses
 
 def determine_trade_decision(rows: List[Dict], current_index: int) -> Tuple[int, int]:
