@@ -7,11 +7,44 @@ def calculate_5_sma(demo_values: List[float]) -> float:
         return 0.0
     return sum(demo_values[-5:]) / 5
 
-def calculate_consecutive_losses_today(rows: List[Dict], current_index: int) -> int:
-    """Calculate consecutive loss trades for the current day up to current_index."""
-    if not rows or current_index >= len(rows):
+def calculate_consecutive_losses_today(rows: List[Dict], current_index: int = None, target_date: str = None) -> int:
+    """Calculate consecutive loss trades for the current day up to current_index.
+    
+    Args:
+        rows: List of trade rows
+        current_index: Index of the row to evaluate (for equity curve). If None, uses all rows.
+        target_date: Date to check (for live trading). If None, uses rows[current_index].get('date')
+    """
+    if not rows:
         return 0
-    trade_date = rows[current_index].get('date', '')
+    
+    # For live trading: use target_date (today's date) and check all rows
+    if current_index is None:
+        if target_date is None:
+            return 0
+        consecutive_losses = 0
+        # Iterate backwards from the most recent trade
+        for j in range(len(rows) - 1, -1, -1):
+            row = rows[j]
+            row_date = row.get('date', '')
+            row_result = row.get('result', '').strip()
+            
+            # Stop if we reach a different day
+            if row_date != target_date:
+                break
+            
+            # Count consecutive SLs, stop on TP or CLOSE
+            if row_result == 'SL':
+                consecutive_losses += 1
+            elif row_result in ('TP', 'CLOSE'):
+                break
+        
+        return consecutive_losses
+    
+    # For equity curve: use current_index and get date from that row
+    if current_index >= len(rows):
+        return 0
+    trade_date = target_date if target_date else rows[current_index].get('date', '')
     consecutive_losses = 0
     
     # Iterate backwards from the current trade to count consecutive SLs
@@ -32,21 +65,34 @@ def calculate_consecutive_losses_today(rows: List[Dict], current_index: int) -> 
     
     return consecutive_losses
 
-def determine_trade_decision(rows: List[Dict], current_index: int) -> Tuple[int, int]:
+def determine_trade_decision(rows: List[Dict], current_index: int = None, target_date: str = None) -> Tuple[int, int, str]:
     """
     Determine trade decision based on new rules.
     
+    Args:
+        rows: List of trade rows
+        current_index: Index of the row to evaluate (for equity curve). If None, uses all rows for live trading.
+        target_date: Date to check (for live trading). If None, uses rows[current_index].get('date')
+    
     Returns:
-        Tuple of (is_trade, quantity_multiplier)
+        Tuple of (is_trade, quantity_multiplier, reason)
         - is_trade: 1 for follow trade, -1 for reverse trade, 0 for no trade
         - quantity_multiplier: 1 or 2 based on consecutive losses
+        - reason: "CONSECUTIVE-LOSSES", "LAST-LOSS", or ""
     """
-    consecutive_losses_today = calculate_consecutive_losses_today(rows, current_index)
+    consecutive_losses_today = calculate_consecutive_losses_today(rows, current_index, target_date)
     
     # Check if last trade was SL (all-time rule)
     last_trade_result = ''
-    if current_index > 0:
+    if current_index is not None and current_index > 0:
         last_trade_result = rows[current_index - 1].get('result', '').strip()
+    elif rows:
+        # For live trading (current_index is None), check the most recent trade
+        for row in reversed(rows):
+            result = row.get('result', '').strip()
+            if result:
+                last_trade_result = result
+                break
     
     # Determine if we should place live orders
     should_place_live_orders_consecutive = consecutive_losses_today >= 2
@@ -56,17 +102,20 @@ def determine_trade_decision(rows: List[Dict], current_index: int) -> Tuple[int,
     if should_place_live_orders_consecutive:
         # Consecutive loss rule: follow trade (normal direction)
         is_trade = 1
+        reason = "CONSECUTIVE-LOSSES"
     elif should_place_live_orders_last_loss:
         # Last loss rule: reverse trade
         is_trade = -1
+        reason = "LAST-LOSS"
     else:
         # No condition met: no trade
         is_trade = 0
+        reason = ""
     
     # Determine quantity multiplier
     quantity_multiplier = 2 if consecutive_losses_today >= 3 else 1
     
-    return is_trade, quantity_multiplier
+    return is_trade, quantity_multiplier, reason
 
 def apply_equity_curve_logic(input_file: str, output_file: str) -> None:
     """Read backup CSV, apply equity curve trading logic, and save to output."""
@@ -115,7 +164,7 @@ def apply_equity_curve_logic(input_file: str, output_file: str) -> None:
     
     for i, row in enumerate(rows):
         # Determine trade decision using shared logic
-        is_trade, quantity_multiplier = determine_trade_decision(rows, i)
+        is_trade, quantity_multiplier, _ = determine_trade_decision(rows, i)
         row['is_trade'] = is_trade
         
         # Calculate equity_curve_trading_value

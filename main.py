@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import os
+import pdb
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -905,17 +906,31 @@ class TradingGUI:
             self.chart_canvas.draw()
 
     def _update_reverse_order_checkbox(self) -> None:
-        """Update Reverse Order checkbox based on signal vs 5 SMA."""
+        """Update Reverse Order checkbox based on win-loss-counter logic."""
         # Skip update if locked
         if self.reverse_order_lock_var.get():
             return
         
-        latest_signal, latest_sma_5 = self._get_latest_closed_trade_signal_and_sma()
+        # Load trade records to check consecutive losses and last trade result
+        rows = []
+        if os.path.exists(self.trade_record_file):
+            with open(self.trade_record_file, 'r', newline='') as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
         
-        # Set checkbox: checked if signal < 5 SMA, unchecked if >=
-        if latest_signal < latest_sma_5:
-            self.reverse_order_var.set(True)
+        if rows:
+            today = date.today().strftime('%Y-%m-%d')
+            is_trade, _, reason = determine_trade_decision(rows, target_date=today)
+            
+            # Sync checkbox with win-loss-counter logic
+            # Check if reverse (is_trade = -1, last loss rule)
+            if is_trade == -1 and reason == "LAST-LOSS":
+                self.reverse_order_var.set(True)
+            else:
+                # Uncheck for follow trade (is_trade = 1) or no trade (is_trade = 0)
+                self.reverse_order_var.set(False)
         else:
+            # No trades yet, uncheck
             self.reverse_order_var.set(False)
 
     def _ensure_trade_record_headers(self) -> None:
@@ -1139,14 +1154,14 @@ class TradingGUI:
         # Calculate is_trade for each row using shared logic
         for i, row in enumerate(rows):
             # Determine trade decision using shared logic
-            is_trade, quantity_multiplier = determine_trade_decision(rows, i)
+            is_trade, quantity_multiplier, _ = determine_trade_decision(rows, i)
             row['is_trade'] = is_trade
         
         # Calculate equity_curve_trading_value for each row using shared logic
         equity_curve_value = 0.0
         for i, row in enumerate(rows):
             # Determine trade decision using shared logic
-            is_trade, quantity_multiplier = determine_trade_decision(rows, i)
+            is_trade, quantity_multiplier, _ = determine_trade_decision(rows, i)
             
             profit_loss_str = row.get('profit_loss', 0)
             if isinstance(profit_loss_str, str):
@@ -1761,12 +1776,12 @@ class TradingGUI:
             reader = csv.DictReader(f)
             rows = list(reader)
         
-        # Find the index of the last row (most recent trade)
         if not rows:
             return 0
         
-        # Use shared function to calculate consecutive losses for the last row
-        return calculate_consecutive_losses_today(rows, len(rows) - 1)
+        # Use shared function with today's date for live trading
+        today = date.today().strftime('%Y-%m-%d')
+        return calculate_consecutive_losses_today(rows, target_date=today)
 
     def _connect_browser(self) -> None:
         """Connect to browser (Firefox or Chrome) for tradovate.com/ninjatrader.com automation."""
@@ -1883,6 +1898,8 @@ class TradingGUI:
             tradovate_tab.set_focus()
             time.sleep(random.random() * 0.2)
             send_keys("{ESC}")
+            send_keys("^b")
+            time.sleep(1)
             send_keys("^b")
             print("Test: Sent Ctrl+B to tradovate.com/ninjatrader.com")
         except Exception as e:
@@ -2079,23 +2096,21 @@ class TradingGUI:
                 live_quantity = quantity  # Use preset quantity
             else:
                 # Apply normal win-loss-counter rules
-                is_trade, quantity_multiplier = determine_trade_decision(rows, len(rows))
+                # Use today's date for live trading decision
+                today = date.today().strftime('%Y-%m-%d')
+                is_trade, quantity_multiplier, reason = determine_trade_decision(rows, target_date=today)
 
-                # Determine actual action based on is_trade state
+                # Determine actual action based on is_trade state and reason
                 if is_trade == 1:
-                    # Follow trade: normal direction (unless manual reverse is checked)
-                    if self.reverse_order_var.get():
-                        actual_action = "SELL" if action == "BUY" else "BUY"
-                        reverse_reason = "MANUAL"
-                    else:
-                        actual_action = action
-                        reverse_reason = ""
+                    # Follow trade: normal direction
+                    actual_action = action
+                    reverse_reason = "AUTO-CONSECUTIVE-LOSSES" if reason == "CONSECUTIVE-LOSSES" else ""
                 elif is_trade == -1:
-                    # Reverse trade: reverse direction (manual reverse has no effect on already reversed trades)
+                    # Reverse trade: reverse direction
                     actual_action = "SELL" if action == "BUY" else "BUY"
                     reverse_reason = "AUTO-LAST-LOSS"
                 else:
-                    # No trade: no live orders regardless of manual reverse checkbox
+                    # No trade: no live orders
                     actual_action = action
                     reverse_reason = ""
 
@@ -2161,7 +2176,7 @@ class TradingGUI:
                     status[-1] += f" ({reverse_reason})"
                 if quantity_multiplier > 1:
                     status[-1] += f" (2x QTY)"
-            
+
             # Record trade once after all orders are sent
             remark = ", ".join(status)
             # Determine reverse_mode: True if actual_action differs from original action
